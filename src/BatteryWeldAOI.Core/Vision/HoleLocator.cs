@@ -220,8 +220,14 @@ internal static class HoleLocator
         foreach (var cand in candidates)
         {
             // 闸门放宽默认开启（见 FitOuterArc 的 relaxGates 说明：实测净收益，真实语料逐像素不变）。
+            // 三类 Otsu 候选没有"中间层拟合"这条退路（见下面 if (!cand.IsLegacy) continue），
+            // 所以外径弧半径允许略小于种子半径（下界判据，见 HoleOuterArcMinRadiusRatioOfSeed）；
+            // 但只有**种子本身像圆盘**时才允许 shrink（HoleOuterArcMinRoundnessForShrink）——
+            // 否则熔核内部的中灰纹理碎片（合成夹具实测圆度 0.28~0.36）会借放宽被误采纳。
+            // legacy 候选仍保留"弧必须向外精化种子"的既有口径，避免改变既有行为。
+            var allowShrink = !cand.IsLegacy && cand.Roundness >= cfg.HoleOuterArcMinRoundnessForShrink;
             var arc = FitOuterArc(gray8, idx, brightLevel, cand.Center, cand.Radius, ringRadius,
-                cand.Separation, cfg, width, height);
+                cand.Separation, cfg, width, height, allowShrink: allowShrink);
             if (arc is not null)
                 return arc;
 
@@ -289,9 +295,14 @@ internal static class HoleLocator
     /// 会被 1.15 判无效，循环于是走到一块熔核碎片上凑出假圆（6.90mm 假 NG）；
     /// 而"弧把圆心搬走"这种真正的风险，由新增的种子一致性判据单独拦住。
     /// </param>
+    /// <param name="allowShrink">
+    /// 是否允许外径弧半径略小于种子半径（自洽下界判据，见
+    /// <see cref="InspectionConfig.HoleOuterArcMinRadiusRatioOfSeed"/>）。三类 Otsu 候选传 true：
+    /// 中间层可能已覆盖整个端面，种子半径≈真孔沿半径，弧并不必然"向外长大"；legacy 候选传 false
+    /// （仍要求 ≥1.05×种子，不通过则退回中间层拟合路径二）。</param>
     private static HoleFit? FitOuterArc(Mat gray8, Mat.Indexer<byte> idx, double brightLevel,
         Point2d seedCenter, double seedRadius, double ringRadius, double separation,
-        InspectionConfig cfg, int width, int height, bool relaxGates = true)
+        InspectionConfig cfg, int width, int height, bool relaxGates = true, bool allowShrink = false)
     {
         var r0 = seedRadius;
         if (r0 < 3 || cfg.HoleOuterArcMinCoverageRatio <= 0)
@@ -383,10 +394,19 @@ internal static class HoleLocator
         // 156 原始像素（3.7mm）、半径 1.8 倍的绿圈。现场 48 帧实测该路径的族值是 0.216~0.241，
         // 0.30 既有 24% 余量又能拦住这一帧。详见 InspectionConfig.MaxPinArcRadiusRatioOfRing。
         //
-        // 半径增长门限：(relaxGates ? 1.05 : 1.15)。**默认放宽到 1.05**——实测这是净收益
-        // （合成夹具既有失败 29→10 例、tests/pp 真实语料 435 帧逐像素不变），详见上面
-        // relaxGates 参数的说明；relaxGates=false 保留原口径，供将来做对照实验。
-        if (arcRadius < (relaxGates ? 1.05 : 1.15) * r0)
+        // 半径门限：
+        //   · legacy 候选（allowShrink=false）保留原口径：弧必须把种子向外精化
+        //     (relaxGates ? 1.05 : 1.15)（实测净收益：合成夹具既有失败 29→10 例、
+        //     tests/pp 真实语料 435 帧逐像素不变）；
+        //   · 三类 Otsu 候选（allowShrink=true）改用**下界判据**：弧半径不得小于
+        //     HoleOuterArcMinRadiusRatioOfSeed×种子半径。原因见该配置项的实测记录
+        //     （`10-15-33 999 / OK_441`：三类中间层已覆盖整个端面，弧 r=15.20 略小于种子 15.32，
+        //      被 1.05 门限误杀，退回卡尺后报"孔位不可信"）。上界与自洽性仍由下面的
+        //     arcRatio/圆心一致性/残差三道闸门负责。
+        var minRadiusRatio = allowShrink
+            ? cfg.HoleOuterArcMinRadiusRatioOfSeed
+            : (relaxGates ? 1.05 : 1.15);
+        if (arcRadius < minRadiusRatio * r0)
             return null;
         var arcRatio = arcRadius / ringRadius;
         if (arcRatio < cfg.MinHoleRadiusRatio || arcRatio > cfg.MaxPinArcRadiusRatioOfRing)

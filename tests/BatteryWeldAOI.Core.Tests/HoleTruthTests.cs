@@ -144,6 +144,58 @@ public class HoleTruthTests
         Assert.True(checkedFrames > 0, "未找到任何真值帧（样本集缺失）");
     }
 
+    /// <summary>
+    /// `10-15-33 999 / OK_441`（2025-09-12，SN …0041）：三类 Otsu 中间层覆盖了整个孔位端面
+    /// （种子 r=15.32 工作px），外径弧拟合 r=15.20（0.992×种子），被旧判据"弧必须 ≥1.05×种子"
+    /// 误杀 → HoleLocator 返回 null → 退回卡尺后逐射线残差 16.4%×半径（上限 10%）→
+    /// 旧行为报"孔位不可信"。
+    ///
+    /// 改为下界自洽判据（<see cref="InspectionConfig.HoleOuterArcMinRadiusRatioOfSeed"/>）后
+    /// 必须走分层外径弧测出正确孔位：原图约 (2613,1933) r≈121，与独立目视/Hough 真值
+    /// ≈(2616,1940) r≈115 吻合；焊环必须经 |∇I| 边缘精修（原图 r≈493，厂商圆 488.4），
+    /// 不再是粗检填洞掩码的 r=534（偏大 ~9%）。样本缺失时跳过。
+    /// </summary>
+    [Fact]
+    public void ThreeClassFullFaceSeed_OuterArcAccepted_AndRingIsEdgeRefined()
+    {
+        var file = FindFrameAnyDate("10-15-33 999");
+        if (file is null)
+        {
+            _output.WriteLine("未找到 tests/pp/2025-09-12 样本，跳过。");
+            return;
+        }
+
+        using var image = Cv2.ImRead(file, ImreadModes.Color);
+        Assert.False(image.Empty(), $"{Path.GetFileName(file)}: 读取失败");
+        var result = _algorithm.Inspect(image, new WeldPoint { Index = 0, Name = "10-15-33 999" });
+
+        var scale = result.SourceSizePx.Width / (double)Math.Max(1, result.ProcessedSizePx.Width);
+        var cx = result.PoleCenterPx.X * scale;
+        var cy = result.PoleCenterPx.Y * scale;
+        var pinR = result.PoleRadiusPx * scale;
+        var ringCx = result.WeldCenterSourcePx.X;
+        var ringCy = result.WeldCenterSourcePx.Y;
+        var ringR = result.WeldRadiusSourcePx;
+        var innerR = result.WeldInnerRadiusPx * scale;
+        _output.WriteLine($"判定={result.DefectTextZh} 异常={result.HasError} D={result.OffsetDistanceMm:F3}mm；" +
+                          $"孔心=({cx:F1},{cy:F1}) r={pinR:F1}；焊环心=({ringCx:F1},{ringCy:F1}) r={ringR:F1}；" +
+                          $"内沿 r={innerR:F1}；依据={result.ErrorMessage}");
+
+        Assert.False(result.HasError, $"不该再报'孔位不可信'：{result.ErrorMessage}");
+        Assert.True(result.IsOk, $"应为良品：{result.DefectTextZh} {result.ErrorMessage}");
+
+        // 孔位必须来自外径弧分层路径（真值≈(2616,1940) r≈115；外径弧实测 (2613,1933) r≈121）
+        var pinError = Math.Sqrt((cx - 2616) * (cx - 2616) + (cy - 1940) * (cy - 1940));
+        Assert.True(pinError <= 40, $"孔心离独立真值 {pinError:F1}px（上限 40）");
+        Assert.InRange(pinR / 115.0, 0.85, 1.25);
+
+        // 焊环必须是边缘精修后的圆（厂商圆 (2640.4,1966.8) r=488.4；粗检填洞圆是 r=534）
+        Assert.InRange(ringR, 470, 515);
+        var ringError = Math.Sqrt((ringCx - 2640.4) * (ringCx - 2640.4)
+                                + (ringCy - 1966.8) * (ringCy - 1966.8));
+        Assert.True(ringError <= 25, $"焊环圆心离厂商圆 {ringError:F1}px（上限 25）");
+    }
+
     /// <summary>从测试输出目录向上找 `tests/pp/2025-09-11/Orignal_pic/*&#47;&lt;时间戳&gt;*.jpg`。</summary>
     private static string? FindFrame(string tag)
     {
@@ -156,6 +208,31 @@ public class HoleTruthTests
                 var hit = Directory.EnumerateFiles(root, $"{tag}*.jpg", SearchOption.AllDirectories).FirstOrDefault();
                 if (hit is not null)
                     return hit;
+            }
+            dir = dir.Parent;
+        }
+        return null;
+    }
+
+    /// <summary>在所有日期批次下找 `tests/pp/*/Orignal_pic/*&#47;&lt;时间戳&gt;*.jpg`。</summary>
+    private static string? FindFrameAnyDate(string tag)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var pp = Path.Combine(dir.FullName, "tests", Root);
+            if (Directory.Exists(pp))
+            {
+                foreach (var batch in Directory.EnumerateDirectories(pp).OrderBy(d => d, StringComparer.Ordinal))
+                {
+                    var root = Path.Combine(batch, "Orignal_pic");
+                    if (!Directory.Exists(root))
+                        continue;
+                    var hit = Directory.EnumerateFiles(root, $"{tag}*.jpg", SearchOption.AllDirectories)
+                        .FirstOrDefault();
+                    if (hit is not null)
+                        return hit;
+                }
             }
             dir = dir.Parent;
         }

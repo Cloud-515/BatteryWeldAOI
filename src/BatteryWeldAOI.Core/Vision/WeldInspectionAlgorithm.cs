@@ -465,19 +465,28 @@ public sealed class WeldInspectionAlgorithm
                 var familyRadius = ring.BaseSize * _cfg.PinRadiusFamilyRatio;
                 var residualRatio = caliper.Radius > 0 ? caliper.ResidualPx / caliper.Radius : double.MaxValue;
                 if (residualRatio > _cfg.CaliperMaxResidualRatio)
+                {
+                    RefineRingForFailureResult(work, ring);
                     return Fail(point, sw,
                         $"孔位不可信：分层未给出候选，卡尺兜底的解与孔沿不自洽" +
                         $"（逐射线残差 {residualRatio:P1}×半径，上限 {_cfg.CaliperMaxResidualRatio:P0}）",
                         work.Size(), sourceSize, ring, caliper);
+                }
                 if (caliper.Radius > _cfg.CaliperMaxRadiusRatioOfFamily * familyRadius)
+                {
+                    RefineRingForFailureResult(work, ring);
                     return Fail(point, sw,
                         $"孔位不可信：分层未给出候选，卡尺兜底的解半径饱和在搜索窗附近" +
                         $"（{caliper.Radius / familyRadius:P0}×孔位族值半径，上限 {_cfg.CaliperMaxRadiusRatioOfFamily:P0}）",
                         work.Size(), sourceSize, ring, caliper);
+                }
             }
         }
         if (pin is null)
+        {
+            RefineRingForFailureResult(work, ring);
             return Fail(point, sw, "未定位到孔位，无法判定焊偏", work.Size(), sourceSize, ring);
+        }
 
         // 孔位是在**精修前**的焊环圆上测量的（射线原点、搜索区都以它为准），而下面的闸门用的是
         // 精修后的焊环半径。两者口径不同，判定依据必须把两个数都写出来——否则操作员看到
@@ -627,6 +636,30 @@ public sealed class WeldInspectionAlgorithm
             ErrorMessage = missingWeldReason,
             ProcessingMs = sw.Elapsed.TotalMilliseconds
         };
+    }
+
+    /// <summary>
+    /// 在**失败返回之前**把焊环圆从"粗检掩码圆"搬到"|∇I| 上量出的熔核外沿"（2026-12-17）。
+    ///
+    /// 正常路径的边界精修在 Step 2.5（孔位之后），需要孔心作为第二起点；而孔位本身失败时
+    /// 会在 Step 2 提前 return，于是失败结果/标注图里的焊环仍是 Detect 的粗检圆——实测
+    /// `10-15-33 999 / OK_441` 粗检圆 r=534（原图px），而同一帧边界精修/厂商圆约 488~493
+    /// （半径偏大 ~9%），界面上看上去就是"红圈套在焊环外面、没贴住外沿"。
+    /// 这里用单起点（altCenter=null，不引入不可信的孔心）精修一次，并套用与 Step 2.5 相同的
+    /// 半径有效性闸门；精修失败或越界则保持原圆不变。
+    /// 只影响原本就以失败返回的帧，不改变任何成功帧的几何量。
+    /// </summary>
+    private void RefineRingForFailureResult(Mat work, RingDetection ring)
+    {
+        if (_cfg.WeldRingRefineProfileOuterRatio <= 0 || _cfg.WeldRingRefineEdgeFraction <= 0)
+            return;
+        var refined = WeldRingLocator.RefineBoundary(work, ring.Center, ring.Radius, _cfg,
+            altCenter: null);
+        if (refined is not { } rf)
+            return;
+        var ratio = rf.Circle.Radius / ring.BaseSize;
+        if (ratio >= _cfg.MinRingRadiusRatio && ratio <= _cfg.MaxRingRadiusRatio)
+            ring.ApplyRefinement(rf.Circle.Center, rf.Circle.Radius, rf.ArcSupport);
     }
 
     /// <summary>

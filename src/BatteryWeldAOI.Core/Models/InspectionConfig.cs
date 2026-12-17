@@ -1120,6 +1120,43 @@ public sealed class InspectionConfig
     /// <inheritdoc cref="HoleOuterArcMinCoverageRatio"/>
     public double HoleOuterArcResidualRatio { get; set; } = 0.15;
 
+    /// <summary>
+    /// 三类 Otsu 候选的**外径弧半径相对种子半径的下限**（自洽判据，2026-12-17 新增）。
+    ///
+    /// 原判据要求外径弧半径 ≥ 1.05×种子半径（"弧必须把种子向外精化"）。它隐含假设
+    /// 中间层掩码只覆盖孔位端面**被照亮的一部分**；但三类 Otsu 的中间层在端面整体落入
+    /// 中灰带时会把整个端面（含中心暗圆）都包进去，种子半径已经≈真孔沿半径，外径弧
+    /// 拟合出的半径反而略小，于是被这道门限判为"没有精化种子"→候选作废。
+    ///
+    /// 实测（`10-15-33 999 / OK_441`，SN …0041，2026-12-17）：三类 Otsu 最大候选（孔位端面）
+    /// 种子 r=15.32（工作px），外径弧覆盖 51%、拟合 r=15.20、残差 0.32px，换算原图
+    /// (2613,1933) r≈121，与图上真实孔位（≈(2616,1940) r≈115）吻合；却因 15.20 &lt; 1.05×15.32=16.09
+    /// 被拒 → HoleLocator 返回 null → 退回卡尺后抓到混杂边界（残差 16.4%×半径）→ 报"孔位不可信"。
+    ///
+    /// 改为**下界判据**：弧半径不得小于 <see cref="HoleOuterArcMinRadiusRatioOfSeed"/>×种子半径
+    /// （拦"弧缩成种子内部的一个小圆"），上限与自洽性仍由既有闸门负责——弧/环比
+    /// [<see cref="MinHoleRadiusRatio"/>, <see cref="MaxPinArcRadiusRatioOfRing"/>]、
+    /// 弧心离种子 ≤ max(种子半径, 6px)、拟合残差 ≤
+    /// <see cref="HoleOuterArcResidualRatio"/>×弧半径。取 0.85 给"种子含边缘溢像素"留 15% 余量。
+    ///
+    /// 只对**非 legacy（三类 Otsu）候选**生效：legacy（递归 Otsu）候选在弧不通过时还有
+    /// "中间层拟合"路径二可退，不改变既有 435 帧的逐像素结果（见 HoleLocator 的说明）。
+    ///
+    /// 另外，允许 shrink 的种子还必须**本身像圆盘**（<see cref="HoleOuterArcMinRoundnessForShrink"/>）：
+    /// 三类 Otsu 带里熔核的内部纹理碎片同样能落进候选列表，合成夹具实测它们的圆度只有
+    /// 0.28~0.36，下界放宽后会被外径弧"救活"成近似孔位的错圆（`BrightWeld_OkPoint` seed 5/6 与
+    /// `MisalignedPoint` seed 1 因此测偏 0.2~0.8mm）；两个目标真帧的孔位端面候选圆度是
+    /// 0.80 / 0.68。取 0.6 与路径二对 legacy 候选的圆度门限同一口径。
+    /// </summary>
+    public double HoleOuterArcMinRadiusRatioOfSeed { get; set; } = 0.85;
+
+    /// <summary>
+    /// 允许外径弧小于种子半径（<see cref="HoleOuterArcMinRadiusRatioOfSeed"/>）的
+    /// **种子圆度下限**（圆度 = 最大内切圆半径 / 等效半径，与路径二的圆度门限同口径）。
+    /// 见 <see cref="HoleOuterArcMinRadiusRatioOfSeed"/> 的实测记录。
+    /// </summary>
+    public double HoleOuterArcMinRoundnessForShrink { get; set; } = 0.6;
+
     // ---- 缺陷判定 ----
     /// <summary>环弧角度覆盖率下限（0~1）。未成环 = 未焊透/漏焊。良品实测恒为 1.00。</summary>
     public double MinRingCoverage { get; set; } = 0.75;
