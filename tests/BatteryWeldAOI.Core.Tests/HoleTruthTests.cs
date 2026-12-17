@@ -196,6 +196,68 @@ public class HoleTruthTests
         Assert.True(ringError <= 25, $"焊环圆心离厂商圆 {ringError:F1}px（上限 25）");
     }
 
+    /// <summary>
+    /// SN …0028 的两张"黑环/冲白"帧（2025-09-12，用户 2026-12-17 报）：
+    ///   · `02-12-46 585 / OK_471`（Img000）：正常帧，内沿旧方法取不到（熔核环宽 --），
+    ///     小窗纹理回退后必须取到内沿；焊环/孔位与独立真值一致；
+    ///   · `02-13-02 410 / OK_501`（Img010）：冲白把熔核环切成几段 → 掩码种子圆心偏 16 工作px，
+    ///     孔位搜索圆错过了真实孔位 → 曾报"孔位不可信（残差 39.1%）"；
+    ///     边缘自洽焊环回退 + 重试孔位后必须 OK：环 ≈(2601.6,1839.3) r≈483、
+    ///     孔 ≈(2669,1798) r≈133（独立真值 (2672.2,1800.6) r≈129）、D≈1.86mm；
+    ///     且内沿也必须取到。样本缺失时跳过。
+    /// </summary>
+    [Fact]
+    public void BlackRingFrames_EdgeRingFallbackAndInnerEdge()
+    {
+        var frames = new (string Tag, double PinX, double PinY, double PinR,
+            double RingX, double RingY, double RingR, double MaxD)[]
+        {
+            ("02-12-46 585", 2441.7, 1684.1, 128.1, 2586.4, 1735.7, 504.1, 6.6),
+            ("02-13-02 410", 2672.2, 1800.6, 128.9, 2601.5, 1839.1, 483.0, 6.6),
+        };
+        var checkedFrames = 0;
+        foreach (var (tag, pinX, pinY, pinR, ringX, ringY, ringR, maxD) in frames)
+        {
+            var file = FindFrameAnyDate(tag);
+            if (file is null)
+                continue;
+            checkedFrames++;
+
+            using var image = Cv2.ImRead(file, ImreadModes.Color);
+            Assert.False(image.Empty(), $"{tag}: 读取失败");
+            var result = _algorithm.Inspect(image, new WeldPoint { Index = 0, Name = tag });
+
+            var scale = result.SourceSizePx.Width / (double)Math.Max(1, result.ProcessedSizePx.Width);
+            var cx = result.PoleCenterPx.X * scale;
+            var cy = result.PoleCenterPx.Y * scale;
+            var pr = result.PoleRadiusPx * scale;
+            var rcx = result.WeldCenterSourcePx.X;
+            var rcy = result.WeldCenterSourcePx.Y;
+            var rr = result.WeldRadiusSourcePx;
+            var innerRx = result.WeldInnerRadiusSourcePx;
+            _output.WriteLine($"{tag}: 判定={result.DefectTextZh} 异常={result.HasError} D={result.OffsetDistanceMm:F3}mm；" +
+                              $"孔=({cx:F1},{cy:F1}) r={pr:F1}；环=({rcx:F1},{rcy:F1}) r={rr:F1}；" +
+                              $"内沿 r={innerRx:F1}；依据={result.ErrorMessage}");
+
+            Assert.False(result.HasError, $"{tag}: 不该报测量失败：{result.ErrorMessage}");
+            Assert.True(result.IsOk, $"{tag}: 应为良品：{result.DefectTextZh}");
+            Assert.True(result.HasValidOffset && result.OffsetDistanceMm < maxD);
+
+            var pinError = Math.Sqrt((cx - pinX) * (cx - pinX) + (cy - pinY) * (cy - pinY));
+            Assert.True(pinError <= 40, $"{tag}: 孔心离独立真值 {pinError:F1}px（上限 40）");
+            Assert.InRange(pr / pinR, 0.85, 1.25);
+
+            var ringError = Math.Sqrt((rcx - ringX) * (rcx - ringX) + (rcy - ringY) * (rcy - ringY));
+            Assert.True(ringError <= 40, $"{tag}: 焊环心离真值 {ringError:F1}px（上限 40）");
+            Assert.InRange(rr / ringR, 0.90, 1.12);
+
+            // 内外沿：必须有内沿且比外半径小（旧口径下这两帧都是"本次未取到熔核内沿"）
+            Assert.True(innerRx > 0, $"{tag}: 未取到熔核内沿（小窗纹理回退失效）");
+            Assert.InRange(innerRx / rr, 0.15, 0.60);
+        }
+        Assert.True(checkedFrames > 0, "未找到 tests/pp/2025-09-12 SN…0028 样本，跳过。");
+    }
+
     /// <summary>从测试输出目录向上找 `tests/pp/2025-09-11/Orignal_pic/*&#47;&lt;时间戳&gt;*.jpg`。</summary>
     private static string? FindFrame(string tag)
     {

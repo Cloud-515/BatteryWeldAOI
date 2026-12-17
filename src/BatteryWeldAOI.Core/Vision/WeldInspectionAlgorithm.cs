@@ -450,42 +450,60 @@ public sealed class WeldInspectionAlgorithm
         // 它会把"半圈孔沿 + 半圈熔核内沿"平均成一个**自洽但无意义**的圆——实测由此静默给出
         // 偏低 2.5 倍的偏移量并判 OK（Img000：1.761mm vs 真值 ≈4.45mm，圆心偏 6.21mm）。
         // 详见 InspectionConfig.CaliperMaxResidualRatio 的实测记录。
-        var hole = HoleLocator.Locate(work, ring.Texture!, ring.Threshold, ring.Center, ring.Radius, _cfg);
-        PinFit? pin;
-        if (hole is { } holeFit)
+        // 孔位定位与卡尺有效性判据抽成局部函数：正常路径调用一次；失败时先用**边缘自洽**的
+        // 焊环精修把圆心搬回熔核外沿（见 TryEdgeConsistentRing），再重试一次（2026-12-17）。
+        PinFit? LocatePin(RingDetection candidateRing, out PinFit? caliper, out string? error)
         {
-            pin = new PinFit(holeFit.Center, holeFit.Radius, Geo.Dist(holeFit.Center, ring.Center),
-                holeFit.ResidualPx, UsedRays: 0, TotalRays: 0);
-        }
-        else
-        {
-            pin = PinLocator.Locate(work, ring.Center, ring.BaseSize, _cfg);
-            if (pin is { } caliper)
+            error = null;
+            caliper = null;
+            var hole = HoleLocator.Locate(work, candidateRing.Texture!, candidateRing.Threshold,
+                candidateRing.Center, candidateRing.Radius, _cfg);
+            if (hole is { } holeFit)
+                return new PinFit(holeFit.Center, holeFit.Radius,
+                    Geo.Dist(holeFit.Center, candidateRing.Center), holeFit.ResidualPx,
+                    UsedRays: 0, TotalRays: 0);
+
+            caliper = PinLocator.Locate(work, candidateRing.Center, candidateRing.BaseSize, _cfg);
+            if (caliper is not { } caliperFit)
+                return null;
+
+            var familyRadius = candidateRing.BaseSize * _cfg.PinRadiusFamilyRatio;
+            var residualRatio = caliperFit.Radius > 0
+                ? caliperFit.ResidualPx / caliperFit.Radius
+                : double.MaxValue;
+            if (residualRatio > _cfg.CaliperMaxResidualRatio)
             {
-                var familyRadius = ring.BaseSize * _cfg.PinRadiusFamilyRatio;
-                var residualRatio = caliper.Radius > 0 ? caliper.ResidualPx / caliper.Radius : double.MaxValue;
-                if (residualRatio > _cfg.CaliperMaxResidualRatio)
-                {
-                    RefineRingForFailureResult(work, ring);
-                    return Fail(point, sw,
-                        $"孔位不可信：分层未给出候选，卡尺兜底的解与孔沿不自洽" +
-                        $"（逐射线残差 {residualRatio:P1}×半径，上限 {_cfg.CaliperMaxResidualRatio:P0}）",
-                        work.Size(), sourceSize, ring, caliper);
-                }
-                if (caliper.Radius > _cfg.CaliperMaxRadiusRatioOfFamily * familyRadius)
-                {
-                    RefineRingForFailureResult(work, ring);
-                    return Fail(point, sw,
-                        $"孔位不可信：分层未给出候选，卡尺兜底的解半径饱和在搜索窗附近" +
-                        $"（{caliper.Radius / familyRadius:P0}×孔位族值半径，上限 {_cfg.CaliperMaxRadiusRatioOfFamily:P0}）",
-                        work.Size(), sourceSize, ring, caliper);
-                }
+                error = $"孔位不可信：分层未给出候选，卡尺兜底的解与孔沿不自洽" +
+                        $"（逐射线残差 {residualRatio:P1}×半径，上限 {_cfg.CaliperMaxResidualRatio:P0}）";
+                return null;
             }
+            if (caliperFit.Radius > _cfg.CaliperMaxRadiusRatioOfFamily * familyRadius)
+            {
+                error = $"孔位不可信：分层未给出候选，卡尺兜底的解半径饱和在搜索窗附近" +
+                        $"（{caliperFit.Radius / familyRadius:P0}×孔位族值半径，上限 {_cfg.CaliperMaxRadiusRatioOfFamily:P0}）";
+                return null;
+            }
+            return caliperFit;
         }
+
+        var pin = LocatePin(ring, out var caliperFit, out var pinError);
         if (pin is null)
         {
-            RefineRingForFailureResult(work, ring);
-            return Fail(point, sw, "未定位到孔位，无法判定焊偏", work.Size(), sourceSize, ring);
+            // 2026-12-17：孔位失败可能只是**焊环种子圆心偏了**造成的级联——实测
+            // `02-13-02 410 / OK_501`（2025-09-12，SN …0028 的 Img010）：冲白把熔核环切成几段，
+            // 掩码候选圆心偏 16 工作px、半径 +4%，孔位搜索圆从偏掉的圆心出发刚好错过真实孔位
+            // （孔心离搜索圆心 29.3px > 搜索半径 29.0px）→ 分层无候选、卡尺残差 39% → 异常。
+            // 先按 |∇I| 边缘把焊环圆搬到自洽外沿，再用新圆心重试一次孔位；成功则继续正常流程，
+            // 仍失败则带着边缘精修后的焊环圆返回 Fail（标注图/报表不再显示偏掉的粗检圆弧）。
+            var edgeRing = TryEdgeConsistentRing(work, ring);
+            if (edgeRing is { } er)
+            {
+                ring.ApplyRefinement(er.Circle.Center, er.Circle.Radius, er.ArcSupport);
+                pin = LocatePin(ring, out caliperFit, out pinError);
+            }
+            if (pin is null)
+                return Fail(point, sw, pinError ?? "未定位到孔位，无法判定焊偏",
+                    work.Size(), sourceSize, ring, caliperFit);
         }
 
         // 孔位是在**精修前**的焊环圆上测量的（射线原点、搜索区都以它为准），而下面的闸门用的是
@@ -601,6 +619,10 @@ public sealed class WeldInspectionAlgorithm
         // 环宽本轮只作诊断量，不参与判定。
         var inner = WeldInnerLocator.Locate(ring.Texture!, ring.Threshold, ring.Center, ring.Radius,
             pin.Center, pin.Radius, _cfg, _cfg.PinCaliperRays);
+        // 旧口径（大窗纹理能量 + 1.15×极柱半径起点）取不到内沿时，用小窗局部纹理回退
+        // （2026-12-17；见 WeldInnerLocator.LocateByLocalTexture）。
+        inner ??= WeldInnerLocator.LocateByLocalTexture(work, ring.Center, ring.Radius,
+            pin.Center, pin.Radius, _cfg, _cfg.PinCaliperRays);
         var innerRadius = 0.0;
         var innerCenter = default(Point2d);
         if (inner is { } innerFit
@@ -639,27 +661,60 @@ public sealed class WeldInspectionAlgorithm
     }
 
     /// <summary>
-    /// 在**失败返回之前**把焊环圆从"粗检掩码圆"搬到"|∇I| 上量出的熔核外沿"（2026-12-17）。
+    /// 孔位定位失败时的**边缘自洽焊环回退**（2026-12-17）。
     ///
-    /// 正常路径的边界精修在 Step 2.5（孔位之后），需要孔心作为第二起点；而孔位本身失败时
-    /// 会在 Step 2 提前 return，于是失败结果/标注图里的焊环仍是 Detect 的粗检圆——实测
-    /// `10-15-33 999 / OK_441` 粗检圆 r=534（原图px），而同一帧边界精修/厂商圆约 488~493
-    /// （半径偏大 ~9%），界面上看上去就是"红圈套在焊环外面、没贴住外沿"。
-    /// 这里用单起点（altCenter=null，不引入不可信的孔心）精修一次，并套用与 Step 2.5 相同的
-    /// 半径有效性闸门；精修失败或越界则保持原圆不变。
-    /// 只影响原本就以失败返回的帧，不改变任何成功帧的几何量。
+    /// 正常路径的边界精修在 Step 2.5（孔位之后），但孔位带自己在 Step 2 就失败了：
+    ///   · 白洞把熔核环切成几段时，纹理掩码圆拟合的圆心会偏十几工作像素（实测
+    ///     `02-13-02 410 / OK_501`：种子圆心 (312.8,242.9) work vs 真外沿 (328.0,231.9) work，
+    ///     半径 64.4 vs 60.9；孔位搜索圆半径 29.0 刚好够不到离搜索圆心 29.3 的真孔心）；
+    ///   · 从偏掉的种子跑一次 RefineBoundary 会落进"弧段只有 ~67%"的伪边界（白洞/黑环把
+    ///     真外沿一段遮掉），仍然不能用。
+    /// 因此这里先按**|∇I| 外沿**直接精修；结果必须过 `MinRingArcSupport` 与半径有效性闸门。
+    /// 不通过时，像第五路径那样在**尺度相对的种子网格**（±MultiSeedRetryRings 步，
+    /// 步长 = MultiSeedRetryStepRatio×半径）上逐点重试，只接受过弧段/半径闸门的圆、
+    /// 取弧段最高者——实测该帧网格内多数种子都收敛到弧段 99.4% 的真外沿圆。
+    /// 找不到合格结果返回 null，调用方保持原圆。
     /// </summary>
-    private void RefineRingForFailureResult(Mat work, RingDetection ring)
+    private RingRefinement? TryEdgeConsistentRing(Mat work, RingDetection ring)
     {
         if (_cfg.WeldRingRefineProfileOuterRatio <= 0 || _cfg.WeldRingRefineEdgeFraction <= 0)
-            return;
-        var refined = WeldRingLocator.RefineBoundary(work, ring.Center, ring.Radius, _cfg,
+            return null;
+
+        bool IsAcceptable(RingRefinement r)
+        {
+            var ratio = r.Circle.Radius / ring.BaseSize;
+            return r.ArcSupport >= _cfg.MinRingArcSupport
+                   && ratio >= _cfg.MinRingRadiusRatio && ratio <= _cfg.MaxRingRadiusRatio;
+        }
+
+        var direct = WeldRingLocator.RefineBoundary(work, ring.Center, ring.Radius, _cfg,
             altCenter: null);
-        if (refined is not { } rf)
-            return;
-        var ratio = rf.Circle.Radius / ring.BaseSize;
-        if (ratio >= _cfg.MinRingRadiusRatio && ratio <= _cfg.MaxRingRadiusRatio)
-            ring.ApplyRefinement(rf.Circle.Center, rf.Circle.Radius, rf.ArcSupport);
+        if (direct is { } d && IsAcceptable(d))
+            return d;
+
+        var hint = ring.BestCandidate ?? new CircleFit(ring.Center, ring.Radius);
+        var familyRadius = 0.5 * (_cfg.MinRingRadiusRatio + _cfg.RingRadiusFamilyMaxRatio)
+                           * ring.BaseSize;
+        var step = hint.Radius * _cfg.MultiSeedRetryStepRatio;
+        var gridRings = Math.Clamp(_cfg.MultiSeedRetryRings, 0, 3);
+        if (step <= 0 || gridRings <= 0)
+            return null;
+
+        RingRefinement? winner = null;
+        for (var gy = -gridRings; gy <= gridRings; gy++)
+        for (var gx = -gridRings; gx <= gridRings; gx++)
+        {
+            if (gx == 0 && gy == 0)
+                continue;   // 已试过直接精修
+            var origin = new Point2d(hint.Center.X + gx * step, hint.Center.Y + gy * step);
+            var refined = WeldRingLocator.RefineBoundary(work, origin, familyRadius, _cfg,
+                altCenter: null);
+            if (refined is not { } rf || !IsAcceptable(rf))
+                continue;
+            if (winner is null || rf.ArcSupport > winner.Value.ArcSupport)
+                winner = rf;
+        }
+        return winner;
     }
 
     /// <summary>

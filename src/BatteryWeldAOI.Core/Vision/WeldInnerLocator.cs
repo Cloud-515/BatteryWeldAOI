@@ -174,7 +174,7 @@ internal static class WeldInnerLocator
         if (Math.Abs(radius - rStart) < 1.0)
             return null;
 
-        // 口径守卫：真内沿的实测内/外半径比约 0.31~0.37，且必然大于极柱半径。
+        // 口径守卫：真内沿的实测内/外半径比约 0.31~0.41，且必然大于极柱半径。
         // 落在 0.6×外半径之外说明拟合到的是外边界附近的纹理，不是内沿。
         if (radius > 0.6 * ringRadius)
             return null;
@@ -186,7 +186,177 @@ internal static class WeldInnerLocator
         }
         var residual = Math.Sqrt(acc / points.Count);
         var concentric = Geo.Dist(center, ringCenter);
-
         return new WeldInnerFit(center, radius, residual, concentric, points.Count);
+    }
+
+    /// <summary>
+    /// 熔核内沿的**小窗纹理回退**（2026-12-17）：当 <see cref="Locate"/> 的 15×15 能量图
+    /// 在起点附近已经被熔核纹理"糊"到阈值之上（起点 r=1.15×极柱半径 常落在真内沿内侧，
+    /// 而大窗的标准差把外侧粗糙纹理抹进来）时，返回 null → 界面显示"未取到熔核内沿"。
+    /// 实测 `02-12-46 585 / OK_471` 与 `02-13-02 410 / OK_501` 都是这种：旧方法 122/122 条
+    /// 可用射线全部在搜索起点 r≈19.0 命中（假内沿守卫直接拒掉）。
+    ///
+    /// 回退做法：用 5×5 小窗局部标准差（纹理尺度更锐、不再把外侧纹理抹进内侧），逐射线扫描
+    /// r ∈ [0.25R, 0.85R]（从外圆心起搜，T2.3 的方向），用**该射线自己的** p10/p90 自适应阈值
+    /// `tau = p10 + 0.25×(p90 − p10)`，取第一个持续 ≥<see cref="InspectionConfig.WeldInnerMinRunPx"/>
+    /// 工作像素的超阈段起点；仍按画面几何弃用穿过孔位圆盘的射线（孔位半径 1.15×）。
+    /// 不写任何绝对灰度阈值；只作环宽诊断量，不参与判定。
+    /// 实测两帧：内/外半径比 0.337 / 0.399，内沿同心偏差 1.5 / 2.4 工作像素，残差 ~1.5px。
+    /// </summary>
+    public static WeldInnerFit? LocateByLocalTexture(Mat gray8, Point2d ringCenter,
+        double ringRadius, Point2d pinCenter, double pinRadius, InspectionConfig cfg, int rays)
+    {
+        if (ringRadius < 12 || pinRadius <= 0 || rays < 8)
+            return null;
+
+        var rStart = Math.Max(2.0, 0.25 * ringRadius);
+        var rEnd = 0.85 * ringRadius;
+        if (rEnd - rStart < 6)
+            return null;
+
+        var baseSize = Math.Min(gray8.Width, gray8.Height);
+        var win = Geo.Odd(baseSize * 0.011, 3, 9);   // base=460 → 5×5
+
+        using var f = new Mat();
+        gray8.ConvertTo(f, MatType.CV_32F);
+        using var f2 = new Mat();
+        Cv2.Multiply(f, f, f2);
+        using var mean = new Mat();
+        using var meanSq = new Mat();
+        Cv2.BoxFilter(f, mean, MatType.CV_32F, new Size(win, win));
+        Cv2.BoxFilter(f2, meanSq, MatType.CV_32F, new Size(win, win));
+        using var meanSquared = new Mat();
+        Cv2.Multiply(mean, mean, meanSquared);
+        using var energy = new Mat();
+        Cv2.Subtract(meanSq, meanSquared, energy);
+        Cv2.Threshold(energy, energy, 0, 0, ThresholdTypes.Tozero);
+        Cv2.Sqrt(energy, energy);
+
+        var width = gray8.Width;
+        var height = gray8.Height;
+        var idx = energy.GetGenericIndexer<float>();
+        const double step = 0.5;
+        var radiusCount = (int)Math.Floor((rEnd - rStart) / step) + 1;
+        if (radiusCount < 10)
+            return null;
+        var radii = new double[radiusCount];
+        for (var i = 0; i < radiusCount; i++)
+            radii[i] = rStart + i * step;
+
+        var samples = new double[radiusCount];
+        var smoothed = new double[radiusCount];
+        var sorted = new double[radiusCount];
+        var radiusAt = new double[radiusCount];
+        var points = new List<Point2d>(rays);
+        var usableRays = 0;
+        var skipRadius = cfg.WeldInnerSearchStartRatio * pinRadius;
+        var persist = Math.Max(2, (int)Math.Round(cfg.WeldInnerMinRunPx / step));
+
+        for (var k = 0; k < rays; k++)
+        {
+            var angle = 2 * Math.PI * k / rays;
+            var ca = Math.Cos(angle);
+            var sa = Math.Sin(angle);
+
+            // 与 Locate 相同：搜索窗与孔位圆盘相交的射线整条弃用（孔位那一侧内沿被遮住）
+            var toPinX = pinCenter.X - ringCenter.X;
+            var toPinY = pinCenter.Y - ringCenter.Y;
+            var along = toPinX * ca + toPinY * sa;
+            var clamped = Math.Clamp(along, rStart, rEnd);
+            var closestX = ringCenter.X + ca * clamped - pinCenter.X;
+            var closestY = ringCenter.Y + sa * clamped - pinCenter.Y;
+            if (closestX * closestX + closestY * closestY < skipRadius * skipRadius)
+                continue;
+
+            usableRays++;
+            var count = 0;
+            for (var i = 0; i < radiusCount; i++)
+            {
+                var x = (int)Math.Round(ringCenter.X + ca * radii[i]);
+                var y = (int)Math.Round(ringCenter.Y + sa * radii[i]);
+                if (x < 1 || x >= width - 1 || y < 1 || y >= height - 1)
+                    continue;
+                samples[count] = idx[y, x];
+                radiusAt[count] = radii[i];
+                count++;
+            }
+            if (count < 10)
+                continue;
+
+            // 3 点移动平均，与 Locate 的核宽下限一致
+            for (var i = 0; i < count; i++)
+            {
+                var sum = 0.0;
+                for (var j = -1; j <= 1; j++)
+                {
+                    var m = i + j;
+                    if (m >= 0 && m < count)
+                        sum += samples[m];
+                }
+                smoothed[i] = sum / 3.0;
+                sorted[i] = smoothed[i];
+            }
+            Array.Sort(sorted, 0, count);
+            var vLo = PercentileSorted(sorted, count, 10);
+            var vHi = PercentileSorted(sorted, count, 90);
+            var rise = vHi - vLo;
+            if (rise < 4.0)
+                continue;   // 射线全是光滑面（冲白/孔面），没有粗糙起始边
+            var tau = vLo + 0.25 * rise;
+
+            for (var i = 0; i + persist <= count; i++)
+            {
+                var run = true;
+                for (var j = 0; j < persist; j++)
+                {
+                    if (smoothed[i + j] <= tau)
+                    {
+                        run = false;
+                        break;
+                    }
+                }
+                if (!run)
+                    continue;
+                var hit = radiusAt[i];
+                if (hit > Math.Max(skipRadius, rStart + 1.0))
+                    points.Add(new Point2d(ringCenter.X + ca * hit, ringCenter.Y + sa * hit));
+                break;
+            }
+        }
+
+        if (points.Count < Math.Max(8, usableRays * 0.5))
+            return null;
+
+        var fit = Geo.FitCircle(points);
+        if (fit is null || fit.Value.Radius < 1)
+            return null;
+
+        var center = fit.Value.Center;
+        var radius = fit.Value.Radius;
+        if (Math.Abs(radius - rStart) < 1.0 || radius > 0.6 * ringRadius)
+            return null;
+
+        double acc = 0;
+        foreach (var p in points)
+        {
+            var d = Geo.Dist(p, center) - radius;
+            acc += d * d;
+        }
+        var residual = Math.Sqrt(acc / points.Count);
+        var concentric = Geo.Dist(center, ringCenter);
+        return new WeldInnerFit(center, radius, residual, concentric, points.Count);
+    }
+
+    private static double PercentileSorted(double[] sorted, int count, double pct)
+    {
+        if (count <= 0)
+            return 0;
+        if (count == 1)
+            return sorted[0];
+        var pos = pct / 100.0 * (count - 1);
+        var lo = (int)Math.Floor(pos);
+        var hi = Math.Min(lo + 1, count - 1);
+        var t = pos - lo;
+        return sorted[lo] * (1 - t) + sorted[hi] * t;
     }
 }

@@ -1038,9 +1038,12 @@ public sealed class InspectionConfig
     /// （不判测量失败——环宽本轮是新增的诊断量，不参与判定）。
     ///
     /// 实测：良品内外圆心偏差中位 1.3px（外半径 526px 时约 0.0025×半径）；
-    /// 而两个含反射细圈残留的帧偏差达 48.8px（约 0.07×半径）。取 0.05 把两者分开。
+    /// 而两个含反射细圈残留的帧偏差达 48.8px（约 0.07×半径）。
+    /// 2026-12-17 由 0.05 放宽到 0.06：新增的小窗纹理回退在 `02-13-02 410 / OK_501`
+    /// 上给出内沿 r≈24.9 工作px、同心偏差 3.1 工作px（= 0.051×外半径 60.9），属正常缺弧拟合误差，
+    /// 却被 0.05 门限判掉（界面显示"未取到熔核内沿"）。0.06 既收下它，又仍与 0.07 的污染帧留出余量。
     /// </summary>
-    public double WeldInnerMaxConcentricDeviationRatio { get; set; } = 0.05;
+    public double WeldInnerMaxConcentricDeviationRatio { get; set; } = 0.06;
 
     // ---- 孔位（焊偏判定基准）检测：三材质分层 ----
     /// <summary>
