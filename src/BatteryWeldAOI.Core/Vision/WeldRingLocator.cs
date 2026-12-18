@@ -865,20 +865,22 @@ internal static class WeldRingLocator
     /// 仅用于与既有精修圆比较：残差更小才采纳（见 WeldInspectionAlgorithm Step 2.5）。
     /// </summary>
     public static RingRefinement? RefineBoundaryByTexture(Mat gray8, Point2d seedCenter,
-        double seedRadius, Point2d? pinCenter, InspectionConfig cfg)
+        double seedRadius, Point2d? pinCenter, InspectionConfig cfg, out bool blackRingUsed)
     {
+        blackRingUsed = false;
         var baseSize = Math.Min(gray8.Height, gray8.Width);
         if (baseSize < 64 || seedRadius < 4)
-            return null;
-        if (pinCenter is not { } pin)
             return null;
 
         var width = gray8.Width;
         var height = gray8.Height;
         var grayIdx = gray8.GetGenericIndexer<byte>();
-        if (!TryFindDarkConcentricRing(grayIdx, width, height, pin, seedRadius,
-                out var blackRadius, out var blackHalf))
-            return null;   // 无黑环 → 不介入
+        var pin = pinCenter ?? default;
+        var blackRadius = 0.0;
+        var blackHalf = 0.0;
+        if (pinCenter is not null)
+            blackRingUsed = TryFindDarkConcentricRing(grayIdx, width, height, pin, seedRadius,
+                out blackRadius, out blackHalf);
 
         // 3×3 小窗：5×5 会把紧邻的黑色凹陷环/白洞边界的响应抹进焊道外沿附近的白色间隙，
         // 使外沿点被拉到黑环上（实测 5×5 在 f1/f2 上 scatter 0.027/不稳定，3×3 为 0.011/稳定）。
@@ -919,13 +921,16 @@ internal static class WeldRingLocator
                     high[i] = false;
                     continue;
                 }
-                var dx = x - pin.X;
-                var dy = y - pin.Y;
-                if (Math.Abs(Math.Sqrt(dx * dx + dy * dy) - blackRadius) <= blackHalf)
+                if (blackRingUsed)
                 {
-                    valid[i] = false;   // 黑环带：不是熔核外沿，采样时剔除
-                    high[i] = false;
-                    continue;
+                    var dx = x - pin.X;
+                    var dy = y - pin.Y;
+                    if (Math.Abs(Math.Sqrt(dx * dx + dy * dy) - blackRadius) <= blackHalf)
+                    {
+                        valid[i] = false;   // 黑环带：不是熔核外沿，采样时剔除
+                        high[i] = false;
+                        continue;
+                    }
                 }
                 valid[i] = true;
                 high[i] = idx[y, x] > threshold;

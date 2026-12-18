@@ -536,9 +536,11 @@ public sealed class WeldInspectionAlgorithm
             // 对检测到孔心同心暗环带的帧，再用局部纹理外沿拟合一次；归一化残差明显更小
             // （<0.75×旧值）才采纳，普通帧与旧结果不冲突时保持原样（见 WeldRingLocator.RefineBoundaryByTexture）。
             var textureRefined = WeldRingLocator.RefineBoundaryByTexture(work, ring.Center,
-                ring.Radius, pin.Center, _cfg);
+                ring.Radius, pin.Center, _cfg, out var textureUsedBlackRing);
             if (textureRefined is { } tr
-                && (refined is null || tr.ResidualScatter < refined.Value.ResidualScatter * 0.75))
+                && (refined is null
+                    || (textureUsedBlackRing
+                        && tr.ResidualScatter < refined.Value.ResidualScatter * 0.75)))
                 refined = tr;
             if (refined is { } rf)
             {
