@@ -197,9 +197,11 @@ public class HoleTruthTests
     }
 
     /// <summary>
-    /// SN …0028 的两张"黑环/冲白"帧（2025-09-12，用户 2026-12-17 报）：
-    ///   · `02-12-46 585 / OK_471`（Img000）：正常帧，内沿旧方法取不到（熔核环宽 --），
-    ///     小窗纹理回退后必须取到内沿；焊环/孔位与独立真值一致；
+    /// SN …0028 的两张"黑环/冲白"帧（2025-09-12，用户 2026-12-17/18 报）：
+    ///   · `02-12-46 585 / OK_471`（Img000）：黑环与熔核外沿交叠/紧邻，旧 |∇I| 精修把黑环边当外沿
+    ///     （r=512 偏大 ~24px、圆心偏 ~45px）；按 3×3 小窗纹理外沿（剔除黑环带）为
+    ///     `(2545.3,1717.7) r≈488`（`FIXPLAN` 第 18 节）。内沿旧方法取不到（熔核环宽 --），
+    ///     小窗纹理回退后必须取到内沿；
     ///   · `02-13-02 410 / OK_501`（Img010）：冲白把熔核环切成几段 → 掩码种子圆心偏 16 工作px，
     ///     孔位搜索圆错过了真实孔位 → 曾报"孔位不可信（残差 39.1%）"；
     ///     边缘自洽焊环回退 + 重试孔位后必须 OK：环 ≈(2601.6,1839.3) r≈483、
@@ -212,7 +214,7 @@ public class HoleTruthTests
         var frames = new (string Tag, double PinX, double PinY, double PinR,
             double RingX, double RingY, double RingR, double MaxD)[]
         {
-            ("02-12-46 585", 2441.7, 1684.1, 128.1, 2586.4, 1735.7, 504.1, 6.6),
+            ("02-12-46 585", 2441.7, 1684.1, 128.1, 2545.3, 1717.7, 487.9, 6.6),
             ("02-13-02 410", 2672.2, 1800.6, 128.9, 2601.5, 1839.1, 483.0, 6.6),
         };
         var checkedFrames = 0;
@@ -248,7 +250,7 @@ public class HoleTruthTests
             Assert.InRange(pr / pinR, 0.85, 1.25);
 
             var ringError = Math.Sqrt((rcx - ringX) * (rcx - ringX) + (rcy - ringY) * (rcy - ringY));
-            Assert.True(ringError <= 40, $"{tag}: 焊环心离真值 {ringError:F1}px（上限 40）");
+            Assert.True(ringError <= 30, $"{tag}: 焊环心离真值 {ringError:F1}px（上限 30）");
             Assert.InRange(rr / ringR, 0.90, 1.12);
 
             // 内外沿：必须有内沿且比外半径小（旧口径下这两帧都是"本次未取到熔核内沿"）

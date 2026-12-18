@@ -844,6 +844,276 @@ internal static class WeldRingLocator
         }
     }
 
+    /// <summary>
+    /// **按局部纹理外沿**拟合熔核外圆（2026-12-18，专治黑环帧的外沿偏离）。
+    ///
+    /// 问题：`RefineBoundary` 的 |∇I| 径向剖面/带内“最后一个显著样本”在**黑环（30mm 凹陷台阶
+    /// 阴影边，与孔同轴、半径约 0.175×base）与熔核外沿相交/紧邻**的帧上会把黑环的强梯度边
+    /// 当成熔核外沿：典型 `02-12-46 585 / OK_471`（SN…0028 Img000）旧精修给
+    /// `(2591.9,1735.8) r=512.0`，而按 5×5 局部纹理 std 外沿（剔除黑环带后）拟合是
+    /// `(2545.3,1717.7) r≈487.9`——旧圆的右/下侧（远离孔位、黑环与熔核交叠的一侧）
+    /// 明显偏出焊道外沿（用户 2026-12-18 报"存在焊环外沿识别偏离"）。
+    ///
+    /// 做法：
+    ///   1. 5×5（0.011×base）局部标准差图，阈值取 median + <see cref="InspectionConfig.TextureThresholdK"/>×(p99−median)
+    ///      —— 与焊环检测同一相对阈值口径，不含绝对灰度阈值；
+    ///   2. 若在 pin 周围检测到**聚拢的暗环带**（径向暗像素占比峰值 ≥0.55，带外纯净）→ 把它从
+    ///      采样中剔除（黑环半径由径向剖面自动定出，不写死产品常数）。无黑环的帧直接返回 null，
+    ///      不改变既有精修结果（零回归风险）；
+    ///   3. 360 条射线从外向内找第一段“连续 ≥3 样本 std &gt; 阈值 且不在黑环带内”的外沿点；
+    ///      迭代剔野点（|残差| &gt; max(1.5px, 2σ)）后用 <see cref="Geo.FitCircle"/> 拟合圆。
+    /// 仅用于与既有精修圆比较：残差更小才采纳（见 WeldInspectionAlgorithm Step 2.5）。
+    /// </summary>
+    public static RingRefinement? RefineBoundaryByTexture(Mat gray8, Point2d seedCenter,
+        double seedRadius, Point2d? pinCenter, InspectionConfig cfg)
+    {
+        var baseSize = Math.Min(gray8.Height, gray8.Width);
+        if (baseSize < 64 || seedRadius < 4)
+            return null;
+        if (pinCenter is not { } pin)
+            return null;
+
+        var width = gray8.Width;
+        var height = gray8.Height;
+        var grayIdx = gray8.GetGenericIndexer<byte>();
+        if (!TryFindDarkConcentricRing(grayIdx, width, height, pin, seedRadius,
+                out var blackRadius, out var blackHalf))
+            return null;   // 无黑环 → 不介入
+
+        // 3×3 小窗：5×5 会把紧邻的黑色凹陷环/白洞边界的响应抹进焊道外沿附近的白色间隙，
+        // 使外沿点被拉到黑环上（实测 5×5 在 f1/f2 上 scatter 0.027/不稳定，3×3 为 0.011/稳定）。
+        var win = Geo.Odd(baseSize * 0.006, 3, 5);   // base=460 → 3×3
+        using var energy = TextureEnergy(gray8, win);
+        var median = Geo.Percentile32F(energy, 50, SampleStep(baseSize));
+        var p99 = Geo.Percentile32F(energy, 99, SampleStep(baseSize));
+        var threshold = Math.Max(6.0, median + cfg.TextureThresholdK * (p99 - median));
+        var idx = energy.GetGenericIndexer<float>();
+
+        var inner = seedRadius * 0.62;
+        var outer = seedRadius * 1.38;
+        if (outer - inner < 8)
+            return null;
+        const int rays = 360;
+        const double step = 0.5;
+        var radiusCount = (int)Math.Floor((outer - inner) / step) + 1;
+        var radii = new double[radiusCount];
+        var valid = new bool[radiusCount];
+        var high = new bool[radiusCount];
+        for (var i = 0; i < radiusCount; i++)
+            radii[i] = inner + i * step;
+
+        var points = new List<Point2d>(rays);
+        for (var k = 0; k < rays; k++)
+        {
+            var angle = 2 * Math.PI * k / rays;
+            var ca = Math.Cos(angle);
+            var sa = Math.Sin(angle);
+            for (var i = 0; i < radiusCount; i++)
+            {
+                var r = radii[i];
+                var x = (int)Math.Round(seedCenter.X + ca * r);
+                var y = (int)Math.Round(seedCenter.Y + sa * r);
+                if ((uint)x >= (uint)width || (uint)y >= (uint)height)
+                {
+                    valid[i] = false;
+                    high[i] = false;
+                    continue;
+                }
+                var dx = x - pin.X;
+                var dy = y - pin.Y;
+                if (Math.Abs(Math.Sqrt(dx * dx + dy * dy) - blackRadius) <= blackHalf)
+                {
+                    valid[i] = false;   // 黑环带：不是熔核外沿，采样时剔除
+                    high[i] = false;
+                    continue;
+                }
+                valid[i] = true;
+                high[i] = idx[y, x] > threshold;
+            }
+
+            // 从外向内找第一段连续 3 个有效高位样本（1.5 工作px）→ 最外侧粗糙纹理的外端
+            double? edge = null;
+            for (var i = radiusCount - 3; i >= 2; i--)
+            {
+                if (!valid[i] || !valid[i - 1] || !valid[i - 2])
+                    continue;
+                if (high[i] && high[i - 1] && high[i - 2])
+                {
+                    edge = radii[i];
+                    break;
+                }
+            }
+            if (edge is { } er && er > inner + 1)
+                points.Add(new Point2d(seedCenter.X + ca * er, seedCenter.Y + sa * er));
+        }
+
+        if (points.Count < Math.Max(90, rays / 2))
+            return null;
+
+        var fit = Geo.FitCircle(points);
+        if (fit is null || fit.Value.Radius < 4)
+            return null;
+
+        // 迭代剔野点：白洞附近/黑环边缘的少数点会被拉偏，保持大部分外沿点在圆上
+        var kept = points;
+        for (var iteration = 0; iteration < 5; iteration++)
+        {
+            var c = fit.Value.Center;
+            var r = fit.Value.Radius;
+            var residuals = new List<double>(kept.Count);
+            foreach (var p in kept)
+                residuals.Add(Geo.Dist(p, c) - r);
+            var mean = 0.0;
+            foreach (var d in residuals)
+                mean += d;
+            mean /= Math.Max(1, residuals.Count);
+            var variance = 0.0;
+            foreach (var d in residuals)
+                variance += (d - mean) * (d - mean);
+            var std = Math.Sqrt(variance / Math.Max(1, residuals.Count));
+            var limit = Math.Max(1.5, 2.0 * std);
+            var next = new List<Point2d>(kept.Count);
+            for (var i = 0; i < kept.Count; i++)
+                if (Math.Abs(residuals[i]) <= limit)
+                    next.Add(kept[i]);
+            if (next.Count < Math.Max(60, rays / 4) || next.Count == kept.Count)
+                break;
+            var refit = Geo.FitCircle(next);
+            if (refit is null || refit.Value.Radius < 4)
+                break;
+            kept = next;
+            fit = refit;
+        }
+
+        var center = fit.Value.Center;
+        var radius = fit.Value.Radius;
+        var ratio = radius / baseSize;
+        if (ratio < cfg.MinRingRadiusRatio || ratio > cfg.MaxRingRadiusRatio)
+            return null;
+
+        double accSq = 0;
+        foreach (var p in kept)
+        {
+            var d = Geo.Dist(p, center) - radius;
+            accSq += d * d;
+        }
+        var residual = Math.Sqrt(accSq / kept.Count);
+        var scatter = radius > 0 ? residual / radius : 1.0;
+        var arcSupport = kept.Count / (double)rays;
+        return new RingRefinement(new CircleFit(center, radius), arcSupport, radius, scatter, 0.0);
+    }
+
+    /// <summary>
+    /// 检测 pin 周围是否有**聚拢的暗环带**（30mm 凹陷台阶阴影边），返回半径与半宽（工作px）。
+    /// 判据：对半径 0.9~1.9×seedRadius 逐 1px 统计圆周上暗像素（&lt; Otsu 阈值）占比，
+    /// 要求峰值 ≥0.55、峰值外侧 8~18px 的圆周暗占比 &lt;0.10（暗环外是白背景），
+    /// 再按峰值 25% 取连续带并加 1px 余量。正常帧（无黑环）通常无此聚拢峰，返回 false。
+    /// </summary>
+    private static bool TryFindDarkConcentricRing(Mat.Indexer<byte> idx, int width, int height,
+        Point2d center, double seedRadius, out double radius, out double halfWidth)
+    {
+        radius = 0;
+        halfWidth = 0;
+        var lo = (int)Math.Floor(seedRadius * 0.9);
+        var hi = (int)Math.Ceiling(seedRadius * 1.9);
+        if (hi - lo < 12)
+            return false;
+
+        var histogram = new int[256];
+        for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+                histogram[idx[y, x]]++;
+        var darkThreshold = OtsuThreshold(histogram, width * height);
+
+        const int angles = 180;
+        var count = hi - lo + 1;
+        var fraction = new double[count];
+        for (var b = 0; b < count; b++)
+        {
+            var r = lo + b + 0.5;
+            var dark = 0;
+            var n = 0;
+            for (var k = 0; k < angles; k++)
+            {
+                var a = 2 * Math.PI * k / angles;
+                var x = (int)Math.Round(center.X + Math.Cos(a) * r);
+                var y = (int)Math.Round(center.Y + Math.Sin(a) * r);
+                if ((uint)x >= (uint)width || (uint)y >= (uint)height)
+                    continue;
+                n++;
+                if (idx[y, x] < darkThreshold)
+                    dark++;
+            }
+            fraction[b] = n > 0 ? dark / (double)n : 0;
+        }
+
+        var peakIndex = 0;
+        var peak = 0.0;
+        for (var b = 0; b < count; b++)
+            if (fraction[b] > peak)
+            {
+                peak = fraction[b];
+                peakIndex = b;
+            }
+        if (peak < 0.55)
+            return false;
+
+        // 暗环外必须是干净的白背景（排除"整个熔核都是暗的"之类的非黑环结构）
+        var outsideSum = 0.0;
+        var outsideN = 0;
+        for (var b = peakIndex + 8; b <= peakIndex + 18 && b < count; b++)
+        {
+            outsideSum += fraction[b];
+            outsideN++;
+        }
+        if (outsideN > 0 && outsideSum / outsideN > 0.10)
+            return false;
+
+        var bandThreshold = peak * 0.25;
+        var left = peakIndex;
+        while (left > 0 && fraction[left - 1] >= bandThreshold)
+            left--;
+        var right = peakIndex;
+        while (right < count - 1 && fraction[right + 1] >= bandThreshold)
+            right++;
+        radius = lo + 0.5 * (left + right) + 0.5;
+        halfWidth = Math.Max(4.0, (right - left) / 2.0 + 1.5);
+        return true;
+    }
+
+    private static int OtsuThreshold(int[] histogram, int total)
+    {
+        if (total <= 0)
+            return 128;
+        double sum = 0;
+        for (var v = 0; v < 256; v++)
+            sum += (double)v * histogram[v];
+        double sumBackground = 0;
+        var weightBackground = 0;
+        var best = 128;
+        var bestVariance = -1.0;
+        for (var t = 0; t < 256; t++)
+        {
+            weightBackground += histogram[t];
+            if (weightBackground == 0)
+                continue;
+            var weightForeground = total - weightBackground;
+            if (weightForeground == 0)
+                break;
+            sumBackground += (double)t * histogram[t];
+            var meanBackground = sumBackground / weightBackground;
+            var meanForeground = (sum - sumBackground) / weightForeground;
+            var variance = (double)weightBackground * weightForeground
+                         * (meanBackground - meanForeground) * (meanBackground - meanForeground);
+            if (variance > bestVariance)
+            {
+                bestVariance = variance;
+                best = t;
+            }
+        }
+        return best;
+    }
+
     /// <summary>Sobel 梯度幅值（CV_32F）。用幅值而非有符号梯度：熔核边界在有的帧是暗→亮、
     /// 有的帧是亮→暗（取决于反光方向），幅值对极性免疫。</summary>
     private static Mat GradientMagnitude(Mat gray8)

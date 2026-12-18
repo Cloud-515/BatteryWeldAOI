@@ -531,6 +531,15 @@ public sealed class WeldInspectionAlgorithm
         {
             var refined = WeldRingLocator.RefineBoundary(work, ring.Center, ring.Radius, _cfg,
                 pin.Center);
+            // 2026-12-18：黑环帧（30mm 凹陷台阶阴影边与熔核外沿交叠/紧邻）会污染 |∇I| 外沿
+            // 精修（实测 `02-12-46 585 / OK_471` 旧圆 r=512 偏出焊道外沿约 24px、圆心偏 45px）。
+            // 对检测到孔心同心暗环带的帧，再用局部纹理外沿拟合一次；归一化残差明显更小
+            // （<0.75×旧值）才采纳，普通帧与旧结果不冲突时保持原样（见 WeldRingLocator.RefineBoundaryByTexture）。
+            var textureRefined = WeldRingLocator.RefineBoundaryByTexture(work, ring.Center,
+                ring.Radius, pin.Center, _cfg);
+            if (textureRefined is { } tr
+                && (refined is null || tr.ResidualScatter < refined.Value.ResidualScatter * 0.75))
+                refined = tr;
             if (refined is { } rf)
             {
                 var ratio = rf.Circle.Radius / ring.BaseSize;

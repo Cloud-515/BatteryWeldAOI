@@ -335,12 +335,15 @@ public sealed class RingCredibilityGateTests
         Assert.DoesNotContain(WeldDefect.MissingWeld, result.Defects);
         Assert.DoesNotContain(WeldDefect.Misaligned, result.Defects);
 
-        var dx = result.WeldCenterSourcePx.X - 2677.0;
-        var dy = result.WeldCenterSourcePx.Y - 1795.9;
+        // 2026-12-18：黑环帧的厂商圆也被黑环带偏（它对本帧 3×3 纹理外沿点的 RMS 残差 4.05 工作px，
+        // 而本算法纹理精修圆 0.65 工作px）；改钉独立纹理外沿真值 (2642.4,1771.3) r≈484.0
+        // （旧圆/厂商圆偏右约 1.5 工作px、半径大 ~2%；见 FIXPLAN 第 18 节）。
+        var dx = result.WeldCenterSourcePx.X - 2642.4;
+        var dy = result.WeldCenterSourcePx.Y - 1771.3;
         var deviation = Math.Sqrt(dx * dx + dy * dy);
         Assert.True(deviation <= 30,
-            $"焊环圆心偏离厂商圆 {deviation:F1} 原始像素（上限 30）");
-        Assert.InRange(result.WeldRadiusSourcePx / 502.0, 0.92, 1.10);
+            $"焊环圆心偏离边缘真值 {deviation:F1} 原始像素（上限 30）");
+        Assert.InRange(result.WeldRadiusSourcePx / 484.0, 0.92, 1.10);
     }
 
     /// <summary>
@@ -389,13 +392,15 @@ public sealed class RingCredibilityGateTests
         Assert.DoesNotContain(WeldDefect.MissingWeld, result.Defects);
         Assert.DoesNotContain(WeldDefect.Misaligned, result.Defects);
 
-        var dx = result.WeldCenterSourcePx.X - 2618.1;
-        var dy = result.WeldCenterSourcePx.Y - 1771.4;
+        // 2026-12-18：厂商圆在本黑环帧也被带偏（对纹理外沿点 RMS 3.42 工作px vs 本算法圆 0.68 工作px）；
+        // 改钉独立纹理外沿真值 (2584.4,1750.2) r≈482.8（见 FIXPLAN 第 18 节）。
+        var dx = result.WeldCenterSourcePx.X - 2584.4;
+        var dy = result.WeldCenterSourcePx.Y - 1750.2;
         var deviation = Math.Sqrt(dx * dx + dy * dy);
         Assert.True(deviation <= 30,
-            $"焊环圆心偏离厂商圆 {deviation:F1} 原始像素（上限 30）——" +
+            $"焊环圆心偏离边缘真值 {deviation:F1} 原始像素（上限 30）——" +
             "修复前这里是 35.8px（黑环把孔锚起点吸走，见 WeldRingRefineMinRoughnessRatio 的说明）");
-        Assert.InRange(result.WeldRadiusSourcePx / 482.4, 0.92, 1.10);
+        Assert.InRange(result.WeldRadiusSourcePx / 482.8, 0.92, 1.10);
     }
 
     /// <summary>
@@ -441,14 +446,15 @@ public sealed class RingCredibilityGateTests
         Assert.DoesNotContain(WeldDefect.MissingWeld, result.Defects);
         Assert.DoesNotContain(WeldDefect.Misaligned, result.Defects);
 
-        // 厂商 `.vdb`：圆心 (2600.5,1900.4)、半径 508.5 原图像素。容差 30px 与同文件其它用例一致
-        var dx = result.WeldCenterSourcePx.X - 2600.5;
-        var dy = result.WeldCenterSourcePx.Y - 1900.4;
+        // 2026-12-18：厂商圆 (2600.5,1900.4) r=508.5 在本黑环帧对纹理外沿点 RMS 4.39 工作px，
+        // 比本算法纹理精修圆（0.69 工作px）偏左 2.5 工作px、半径大 ~4%；
+        // 改钉独立纹理外沿真值 (2640.0,1910.6) r≈486.1（见 FIXPLAN 第 18 节）。
+        var dx = result.WeldCenterSourcePx.X - 2640.0;
+        var dy = result.WeldCenterSourcePx.Y - 1910.6;
         var deviation = Math.Sqrt(dx * dx + dy * dy);
         Assert.True(deviation <= 30,
-            $"焊环圆心偏离厂商圆 {deviation:F1} 原始像素（上限 30）——" +
-            "本帧实测 26.4px（仲裁选了弧段更高但锁错边界的第二起点；主起点本来只差 5.7px）");
-        Assert.InRange(result.WeldRadiusSourcePx / 508.5, 0.92, 1.10);
+            $"焊环圆心偏离边缘真值 {deviation:F1} 原始像素（上限 30）");
+        Assert.InRange(result.WeldRadiusSourcePx / 486.1, 0.92, 1.10);
     }
 
     /// <summary>

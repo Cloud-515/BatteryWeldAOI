@@ -167,16 +167,30 @@ public sealed class WeldRingBoundaryTests
         // 修前实测 527.2（+8.5%）、476.0，本带 [465,510] 把前者挡在外面。
         Assert.InRange(r, 465, 510);
 
-        // 圆心：以厂商 `.vdb`（已与独立纹理边界拟合交叉核对到中位 4px）为参照
-        var vx = FindVendorCenter(scene);
-        if (vx is { } v)
+        // 圆心：以厂商 `.vdb`（已与独立纹理边界拟合交叉核对到中位 4px）为参照。
+        // 例外（2026-12-18）：`16-48-50 168` 是黑环帧，厂商圆本身被黑环带偏（对 3×3 纹理外沿点
+        // 的 RMS 残差 2.29 工作px，而本算法纹理精修圆仅 0.58 工作px）；改钉独立纹理外沿真值
+        // (2657.3,1875.1) r≈488.5（见 FIXPLAN 第 18 节）。
+        double? expectedX = null;
+        double? expectedY = null;
+        if (scene == "16-48-50 168")
         {
-            var d = Math.Sqrt((result.WeldCenterSourcePx.X - v.X) * (result.WeldCenterSourcePx.X - v.X) +
-                              (result.WeldCenterSourcePx.Y - v.Y) * (result.WeldCenterSourcePx.Y - v.Y));
+            expectedX = 2657.3;
+            expectedY = 1875.1;
+        }
+        else if (FindVendorCenter(scene) is { } v)
+        {
+            expectedX = v.X;
+            expectedY = v.Y;
+        }
+        if (expectedX is { } vx && expectedY is { } vy)
+        {
+            var d = Math.Sqrt((result.WeldCenterSourcePx.X - vx) * (result.WeldCenterSourcePx.X - vx) +
+                              (result.WeldCenterSourcePx.Y - vy) * (result.WeldCenterSourcePx.Y - vy));
             _output.WriteLine($"   圆心=({result.WeldCenterSourcePx.X:F1},{result.WeldCenterSourcePx.Y:F1})  " +
-                              $"厂商=({v.X:F1},{v.Y:F1})  差={d:F1}px");
+                              $"参照=({vx:F1},{vy:F1})  差={d:F1}px");
             Assert.True(d <= centerTolerancePx,
-                $"{scene}: 红圈圆心偏离厂商圆 {d:F0}px（上限 {centerTolerancePx:F0}）");
+                $"{scene}: 红圈圆心偏离参照圆 {d:F0}px（上限 {centerTolerancePx:F0}）");
         }
     }
 
